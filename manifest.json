@@ -1,0 +1,23 @@
+{
+  "name": "HealthGuard - حارس الصحة",
+  "short_name": "HealthGuard",
+  "description": "AI-Powered Medical & Nutrition Assistant | المساعد الطبي والغذائي الذكي",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0c1f18",
+  "theme_color": "#166534",
+  "orientation": "portrait-primary",
+  "lang": "ar",
+  "categories": ["health", "medical", "lifestyle"],
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" },
+    { "src": "apple-touch-icon.png", "sizes": "180x180", "type": "image/png" }
+  ],
+  "screenshots": [],
+  "shortcuts": [
+    { "name": "Enter Lab Tests", "short_name": "Tests", "description": "Enter new lab results", "url": "./index.html#tests" },
+    { "name": "View History", "short_name": "History", "description": "View health history", "url": "./index.html#history" }
+  ]
+}

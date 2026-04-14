@@ -1,0 +1,747 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#166534" />
+  <meta name="description" content="AI-Powered Medical & Nutrition Assistant | المساعد الطبي والغذائي الذكي" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="HealthGuard" />
+  <title>HealthGuard — حارس الصحة</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="apple-touch-icon" href="apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body, #root { height: 100%; }
+    body {
+      background: #0c1f18;
+      font-family: 'Noto Sans', 'Noto Sans Arabic', system-ui, sans-serif;
+      overscroll-behavior: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    #splash {
+      position: fixed; inset: 0; background: #0c1f18;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      z-index: 9999; transition: opacity .4s;
+    }
+    #splash .logo { font-size: 64px; margin-bottom: 16px; }
+    #splash .name { font-size: 24px; font-weight: 900; color: #fff; letter-spacing: .5px; }
+    #splash .sub  { font-size: 13px; color: rgba(255,255,255,.6); margin-top: 6px; }
+    #splash .bar  { width: 120px; height: 3px; background: rgba(255,255,255,.15); border-radius: 2px; margin-top: 32px; overflow: hidden; }
+    #splash .bar-fill { height: 100%; background: #22c55e; border-radius: 2px; animation: load 1.4s ease forwards; }
+    @keyframes load { from { width: 0 } to { width: 100% } }
+    details summary { list-style: none; }
+    details summary::-webkit-details-marker { display: none; }
+    @keyframes hgspin { to { transform: rotate(360deg); } }
+    @keyframes hgfade { from { opacity:0; transform:translateY(8px) } to { opacity:1; transform:translateY(0) } }
+    .pwa-update-banner {
+      position: fixed; bottom: 72px; left: 50%; transform: translateX(-50%);
+      background: #1e40af; color: #fff; border-radius: 12px; padding: 10px 16px;
+      font-size: 12px; font-weight: 700; z-index: 500; display: none;
+      box-shadow: 0 4px 20px rgba(0,0,0,.4);
+    }
+  </style>
+</head>
+<body>
+
+<div id="splash">
+  <div class="logo">🩺</div>
+  <div class="name">HealthGuard</div>
+  <div class="sub">حارس الصحة</div>
+  <div class="bar"><div class="bar-fill"></div></div>
+</div>
+
+<div id="root"></div>
+<div class="pwa-update-banner" id="update-banner">
+  🔄 Update available — <button onclick="applyUpdate()" style="background:none;border:none;color:#93c5fd;font-weight:700;cursor:pointer;text-decoration:underline">Tap to update</button>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+
+<script>
+/* ── Service Worker registration ── */
+let swReg;
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("./sw.js").then(reg => {
+      swReg = reg;
+      reg.addEventListener("updatefound", () => {
+        const nw = reg.installing;
+        nw.addEventListener("statechange", () => {
+          if (nw.state === "installed" && navigator.serviceWorker.controller) {
+            document.getElementById("update-banner").style.display = "block";
+          }
+        });
+      });
+    });
+  });
+}
+function applyUpdate() {
+  if (swReg && swReg.waiting) {
+    swReg.waiting.postMessage({ type: "SKIP_WAITING" });
+    window.location.reload();
+  }
+}
+navigator.serviceWorker && navigator.serviceWorker.addEventListener("controllerchange", () => window.location.reload());
+
+/* ── Hide splash after React mounts ── */
+window.__hideSplash = function() {
+  const s = document.getElementById("splash");
+  if (s) { s.style.opacity = "0"; setTimeout(() => s.remove(), 400); }
+};
+</script>
+
+<script type="text/babel">
+const { useState, useCallback, useEffect } = React;
+
+/* ══════════════════════════════════════════════════════
+   HEALTHGUARD v3 — PWA Edition
+   Storage: localStorage  |  Bilingual AR/EN
+   6 AI Specialist Professors + AI Chef + PDF Export
+   ══════════════════════════════════════════════════════ */
+
+const CLAUDE_API = "https://api.anthropic.com/v1/messages";
+const MODEL      = "claude-sonnet-4-20250514";
+const STORE_KEY  = "hg:history-v3";
+const MAX_REC    = 50;
+
+/* ── localStorage storage (works offline) ── */
+const Stor = {
+  async load()       { try { const r = localStorage.getItem(STORE_KEY); return r ? JSON.parse(r) : []; } catch { return []; } },
+  async save(records){ try { localStorage.setItem(STORE_KEY, JSON.stringify(records)); } catch(e) { console.error(e); } },
+  async clear()      { try { localStorage.removeItem(STORE_KEY); } catch(e) { console.error(e); } },
+};
+
+async function callClaude(system, user, maxTokens = 4096) {
+  const res = await fetch(CLAUDE_API, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model: MODEL, max_tokens: maxTokens, system, messages: [{ role: "user", content: user }] }),
+  });
+  if (!res.ok) throw new Error(await res.text());
+  const data = await res.json();
+  const text = data.content?.find(b => b.type === "text")?.text || "";
+  return JSON.parse(text.replace(/```json\s*/g, "").replace(/```\s*/g, "").trim());
+}
+
+/* ══ DATA ══ */
+const TESTS = [
+  {cat:"diabetes",key:"fbg",       en:"Fasting Blood Glucose",    ar:"سكر الصيام",              unit:"mg/dL",        range:"70–100",  low:70,  high:100, critH:200},
+  {cat:"diabetes",key:"hba1c",     en:"HbA1c",                    ar:"الهيموجلوبين السكري A1c", unit:"%",            range:"< 5.7",   low:null,high:5.7,  critH:9  },
+  {cat:"diabetes",key:"ppg",       en:"Post-Meal Glucose (2h)",    ar:"سكر بعد الأكل",           unit:"mg/dL",        range:"< 140",   low:null,high:140,  critH:250},
+  {cat:"diabetes",key:"insulin",   en:"Fasting Insulin",           ar:"الأنسولين الصيامي",       unit:"uIU/mL",       range:"2–25",    low:2,   high:25             },
+  {cat:"kidney",  key:"creatinine",en:"Creatinine",                ar:"الكرياتينين",             unit:"mg/dL",        range:"0.5–1.2", low:0.5, high:1.2, critH:3  },
+  {cat:"kidney",  key:"egfr",      en:"eGFR",                      ar:"معدل الترشيح الكبيبي",    unit:"mL/min",       range:"> 60",    low:60,  high:null,critL:30  },
+  {cat:"kidney",  key:"bun",       en:"BUN / Urea Nitrogen",       ar:"نيتروجين اليوريا",         unit:"mg/dL",        range:"7–20",    low:7,   high:20,  critH:50 },
+  {cat:"kidney",  key:"uricacid",  en:"Uric Acid",                 ar:"حمض اليوريك",             unit:"mg/dL",        range:"2.5–6.5", low:2.5, high:6.5, critH:9  },
+  {cat:"heart",   key:"totchol",   en:"Total Cholesterol",         ar:"الكوليسترول الكلي",        unit:"mg/dL",        range:"< 200",   low:null,high:200, critH:240},
+  {cat:"heart",   key:"ldl",       en:"LDL Cholesterol",           ar:"الكوليسترول الضار LDL",    unit:"mg/dL",        range:"< 100",   low:null,high:100, critH:160},
+  {cat:"heart",   key:"hdl",       en:"HDL Cholesterol",           ar:"الكوليسترول النافع HDL",   unit:"mg/dL",        range:"> 50",    low:45,  high:null,critL:35  },
+  {cat:"heart",   key:"tg",        en:"Triglycerides",             ar:"الدهون الثلاثية",          unit:"mg/dL",        range:"< 150",   low:null,high:150, critH:500},
+  {cat:"bp",      key:"sbp",       en:"Systolic BP (Upper)",       ar:"الضغط الانقباضي (العلوي)", unit:"mmHg",         range:"90–120",  low:90,  high:120, critH:180},
+  {cat:"bp",      key:"dbp",       en:"Diastolic BP (Lower)",      ar:"الضغط الانبساطي (السفلي)", unit:"mmHg",         range:"60–80",   low:60,  high:80,  critH:120},
+  {cat:"liver",   key:"alt",       en:"ALT (Liver Enzyme)",        ar:"انزيم الكبد ALT",          unit:"U/L",          range:"7–56",    low:7,   high:56,  critH:200},
+  {cat:"liver",   key:"ast",       en:"AST (Liver Enzyme)",        ar:"انزيم الكبد AST",          unit:"U/L",          range:"10–40",   low:10,  high:40,  critH:200},
+  {cat:"blood",   key:"hgb",       en:"Hemoglobin",                ar:"الهيموجلوبين",             unit:"g/dL",         range:"12–17",   low:12,  high:17,  critL:8  },
+  {cat:"blood",   key:"wbc",       en:"WBC",                       ar:"كريات الدم البيضاء",       unit:"K/uL",         range:"4.5–11",  low:4.5, high:11            },
+  {cat:"blood",   key:"plt",       en:"Platelets",                 ar:"الصفائح الدموية",          unit:"K/uL",         range:"150–400", low:150, high:400, critL:50 },
+  {cat:"minerals",key:"vitd",      en:"Vitamin D",                 ar:"فيتامين د",               unit:"ng/mL",        range:"30–100",  low:30,  high:100, critL:10 },
+  {cat:"minerals",key:"b12",       en:"Vitamin B12",               ar:"فيتامين ب12",              unit:"pg/mL",        range:"200–900", low:200, high:900, critL:100},
+  {cat:"minerals",key:"ferritin",  en:"Ferritin",                  ar:"الفيريتين",               unit:"ng/mL",        range:"12–200",  low:12,  high:200           },
+  {cat:"minerals",key:"potassium", en:"Potassium",                 ar:"البوتاسيوم",               unit:"mEq/L",        range:"3.5–5.0", low:3.5, high:5.0, critH:6.5,critL:2.5},
+  {cat:"minerals",key:"sodium",    en:"Sodium",                    ar:"الصوديوم",                unit:"mEq/L",        range:"135–145", low:135, high:145, critL:120},
+  {cat:"thyroid", key:"tsh",       en:"TSH (Thyroid)",             ar:"هرمون الغدة الدرقية TSH",  unit:"mIU/L",        range:"0.4–4.0", low:0.4, high:4.0, critH:10 },
+  {cat:"thyroid", key:"ft4",       en:"Free T4",                   ar:"هرمون T4 الحر",           unit:"ng/dL",        range:"0.8–1.8", low:0.8, high:1.8           },
+];
+const BODY = [
+  {key:"age",   en:"Age",                ar:"العمر",      unit:"years",placeholder:"e.g. 65"},
+  {key:"gender",en:"Gender",             ar:"الجنس",      unit:"F/M",  placeholder:"F or M" },
+  {key:"weight",en:"Weight",             ar:"الوزن",      unit:"kg",   placeholder:"e.g. 75"},
+  {key:"height",en:"Height",             ar:"الطول",      unit:"cm",   placeholder:"e.g. 160"},
+  {key:"waist", en:"Waist Circumference",ar:"محيط الخصر", unit:"cm",   placeholder:"e.g. 90"},
+];
+const CATS = {
+  body:    {en:"Personal Info & Body Metrics", ar:"المعلومات الشخصية ومقاييس الجسم",icon:"👤"},
+  diabetes:{en:"Blood Sugar & Diabetes",       ar:"سكر الدم والسكري",                 icon:"🩸"},
+  kidney:  {en:"Kidney Function",              ar:"وظائف الكلى",                      icon:"🫘"},
+  heart:   {en:"Heart & Cholesterol",          ar:"القلب والكوليسترول",               icon:"❤️"},
+  bp:      {en:"Blood Pressure",               ar:"ضغط الدم",                         icon:"💉"},
+  liver:   {en:"Liver Function",               ar:"وظائف الكبد",                      icon:"🧫"},
+  blood:   {en:"Blood Count (CBC)",            ar:"صورة الدم الكاملة",                icon:"🔬"},
+  minerals:{en:"Vitamins & Minerals",          ar:"الفيتامينات والمعادن",             icon:"💊"},
+  thyroid: {en:"Thyroid",                      ar:"الغدة الدرقية",                    icon:"🦋"},
+};
+const SPEC_NAMES = {
+  en:{diabetes:"Diabetology",kidney:"Nephrology",heart:"Cardiology",hypertension:"Hypertension",obesity:"Obesity & Metabolism",nutrition:"Clinical Nutrition"},
+  ar:{diabetes:"السكري",     kidney:"أمراض الكلى",heart:"أمراض القلب",hypertension:"ضغط الدم", obesity:"السمنة",              nutrition:"التغذية"},
+};
+const TREND_METRICS = [
+  {key:"fbg",       en:"FBG",          ar:"سكر الصيام",    unit:"mg/dL",dir:"bad"    },
+  {key:"hba1c",     en:"HbA1c",        ar:"A1c",           unit:"%",    dir:"bad"    },
+  {key:"sbp",       en:"Sys. BP",      ar:"ضغط انقباضي",   unit:"mmHg", dir:"bad"    },
+  {key:"creatinine",en:"Creatinine",   ar:"كرياتينين",     unit:"mg/dL",dir:"bad"    },
+  {key:"ldl",       en:"LDL",          ar:"كول. ضار",      unit:"mg/dL",dir:"bad"    },
+  {key:"hdl",       en:"HDL",          ar:"كول. نافع",     unit:"mg/dL",dir:"good"   },
+  {key:"tg",        en:"Triglycerides",ar:"دهون ثلاثية",   unit:"mg/dL",dir:"bad"    },
+  {key:"vitd",      en:"Vitamin D",    ar:"فيتامين د",     unit:"ng/mL",dir:"good"   },
+  {key:"hgb",       en:"Hemoglobin",   ar:"هيموجلوبين",    unit:"g/dL", dir:"neutral"},
+];
+
+function getStatus(t, raw) {
+  const v = parseFloat(raw);
+  if (isNaN(v) || raw === "") return "empty";
+  if (t.critH !== undefined && v >= t.critH) return "critH";
+  if (t.critL !== undefined && v <= t.critL) return "critL";
+  if (t.high  != null && v > t.high) return "high";
+  if (t.low   != null && v < t.low)  return "low";
+  return "normal";
+}
+const SS = {
+  normal:{bg:"#dcfce7",color:"#166534",lbl:{en:"Normal",    ar:"طبيعي"      }},
+  high:  {bg:"#fef9c3",color:"#854d0e",lbl:{en:"High",      ar:"مرتفع"      }},
+  low:   {bg:"#dbeafe",color:"#1e40af",lbl:{en:"Low",       ar:"منخفض"      }},
+  critH: {bg:"#fee2e2",color:"#991b1b",lbl:{en:"Crit. HIGH",ar:"حرج مرتفع" }},
+  critL: {bg:"#fee2e2",color:"#991b1b",lbl:{en:"Crit. LOW", ar:"حرج منخفض" }},
+  empty: {bg:"transparent",color:"#9ca3af",lbl:{en:"",ar:""}},
+};
+const OS = {
+  excellent:{bg:"#14532d",text:"#bbf7d0",lbl:{en:"Excellent",      ar:"ممتاز"         }},
+  good:     {bg:"#1e3a8a",text:"#bfdbfe",lbl:{en:"Good",           ar:"جيد"           }},
+  attention:{bg:"#78350f",text:"#fde68a",lbl:{en:"Needs Attention",ar:"يحتاج انتباهاً"}},
+  critical: {bg:"#7f1d1d",text:"#fecaca",lbl:{en:"Critical",       ar:"حرج"           }},
+};
+
+const SYS_ORCH = `You are a medical AI orchestrator leading 6 consultant professors (35 years each): Diabetologist, Nephrologist, Cardiologist, Hypertension Specialist, Obesity Specialist, Clinical Nutritionist. Use root-cause failure analysis. If historical data provided, compare and note trends.
+Return ONLY raw JSON:
+{"overallStatus":"excellent"|"good"|"attention"|"critical","overallScore":<0-100>,"urgentAlerts":[{"en":"...","ar":"..."}],"conditions":[{"nameEn":"...","nameAr":"...","severity":"mild"|"moderate"|"severe","icon":"emoji"}],"specialists":{"diabetes":{"statusEn":"...","statusAr":"...","findingsEn":"...","findingsAr":"...","recommendationsEn":["..."],"recommendationsAr":["..."]},"kidney":{same},"heart":{same},"hypertension":{same},"obesity":{same},"nutrition":{same}},"foodGuide":{"eat":[{"foodEn":"...","foodAr":"...","quantityEn":"...","quantityAr":"...","timingEn":"...","timingAr":"...","reasonEn":"...","reasonAr":"..."}],"limit":[same],"avoid":[same]},"mealTimingEn":"...","mealTimingAr":"..."}
+10+ eat[], 6+ limit[], 10+ avoid[]. All text bilingual.`;
+
+const SYS_TREND = `You are a senior longitudinal medical analyst. Analyze patient historical data for trends and risks.
+Return ONLY raw JSON:
+{"overallTrend":"improving"|"stable"|"worsening"|"mixed","overallTrendLabelEn":"...","overallTrendLabelAr":"...","summaryEn":"...","summaryAr":"...","improving":[{"metricEn":"...","metricAr":"...","detailEn":"...","detailAr":"..."}],"worsening":[{"metricEn":"...","metricAr":"...","detailEn":"...","detailAr":"...","urgencyEn":"...","urgencyAr":"..."}],"priorityActionsEn":["..."],"priorityActionsAr":["..."],"forecastEn":"...","forecastAr":"...","nutritionAdjustEn":"...","nutritionAdjustAr":"..."}`;
+
+const SYS_CHEF = `You are the world's greatest therapeutic chef. Create Michelin-quality meals within medical constraints.
+Return ONLY raw JSON:
+{"breakfast":{"nameEn":"...","nameAr":"...","descEn":"...","descAr":"...","prepTime":"...","servings":"...","ingredients":[{"itemEn":"...","itemAr":"...","qty":"..."}],"stepsEn":["..."],"stepsAr":["..."],"chefTipEn":"...","chefTipAr":"...","benefits":["..."]},"lunch":{same},"dinner":{same},"snack":{same}}
+All text bilingual EN+AR.`;
+
+const T = {
+  en:{
+    langBtn:"🌐 العربية",
+    nav:{home:"Home",tests:"Tests",analysis:"Results",food:"Food",meals:"Chef",history:"History"},
+    home:{welcome:"Welcome to HealthGuard",subtitle:"AI system led by 6 specialist professors — analyzes your lab results, learns from your history, creates your personalized therapeutic nutrition plan.",steps:[{n:"1",title:"Enter Lab Results",desc:"Input your test values."},{n:"2",title:"AI Analysis",desc:"6 professors analyze with history context."},{n:"3",title:"Personalized Food",desc:"Exact foods, quantities, timing."},{n:"4",title:"Chef Meal Plan",desc:"AI chef creates therapeutic recipes."}],startBtn:"Start: Enter Lab Results →",disclaimer:"⚕️ Educational purposes only. Always consult your physician.",recentHistory:"Recent Sessions",noHistory:"No history yet — enter your lab results to begin.",viewHistory:"View All →"},
+    tests:{title:"Laboratory Test Results",subtitle:"Enter values from your lab report.",analyzeBtn:"Analyze with AI Medical Team →",analyzing:"Analyzing… 6 professors reviewing",tip:"💡 More values = more accurate personalized analysis.",clearBtn:"Clear",range:"Normal range"},
+    analysis:{title:"Medical Analysis Report",runFirst:"Enter lab results in Tests tab and click Analyze.",overall:"Overall Status",urgent:"⚠️ Urgent Alerts",conditions:"Detected Conditions",noConditions:"No significant conditions detected",specialists:"Specialist Professor Reports",vs:"vs prev"},
+    food:{title:"Your Personalized Food Guide",runFirst:"Complete your analysis first.",eat:"✅ Eat Freely",limit:"⚠️ Eat in Moderation",avoid:"❌ Avoid",qty:"Daily Amount",timing:"Best Time",why:"Why",timingGuide:"Meal Timing Guide"},
+    meals:{title:"AI Chef Meal Plan",sub:"Therapeutic cuisine from your world-class AI chef",runFirst:"Complete your analysis first.",genBtn:"Generate My Personalized Meal Plan 👨‍🍳",genBusy:"Your AI chef is crafting your meal plan…",breakfast:"🌅 Breakfast",lunch:"☀️ Lunch",dinner:"🌙 Dinner",snack:"🍎 Snacks",prep:"Prep",servings:"Serves",ingr:"Ingredients",steps:"Steps",tip:"Chef's Secret",benefits:"Benefits"},
+    history:{title:"Health History & Trends",subtitle:"Your medical journey tracked over time",noHistory:"No analysis history yet.",sessions:"sessions",session:"Session",loadSession:"Load values",deleteSession:"Delete",deleteAll:"Delete All History",confirmDelete:"Delete ALL history? Cannot be undone.",trendTitle:"AI Trend Analysis",trendBtn:"Run AI Trend Analysis 📈",trendBusy:"Analyzing your health trends…",trendNeed2:"Need at least 2 sessions to analyze trends.",improving:"📈 Improving",worsening:"📉 Worsening",priority:"Priority Actions",forecast:"Forecast",trendChart:"Health Score Over Time",metricsChart:"Key Metrics Trends"},
+    export:{title:"Export PDF Reports",subtitle:"Professional doctor-ready reports",btn:"📄 PDF",r1:"Medical Analysis Report",r1s:"Score • Findings • Test values • Alerts",r2:"Food Guide Report",r2s:"Eat/limit/avoid • Quantities • Timing",r3:"History & Trends Report",r3s:"All sessions • Trend analysis • Metrics",r4:"Meal Plan Report",r4s:"Full recipes • Ingredients • Steps",r5:"Complete Doctor Report",r5s:"All sections combined — ideal for doctor visits",tip:"💡 In print dialog, choose 'Save as PDF' as destination.",noData:"No data to export. Complete an analysis first."},
+    saved:"✓ Saved to history",err:"Error — please try again.",
+  },
+  ar:{
+    langBtn:"🌐 English",
+    nav:{home:"الرئيسية",tests:"التحاليل",analysis:"النتائج",food:"الغذاء",meals:"الشيف",history:"السجل"},
+    home:{welcome:"أهلاً بك في حارس الصحة",subtitle:"نظام ذكاء اصطناعي بقيادة 6 أساتذة متخصصين يحللون تحاليلك، يتعلمون من تاريخك، ويضعون خطة تغذية علاجية مخصصة.",steps:[{n:"1",title:"أدخلي نتائج التحاليل",desc:"أدخلي القيم في تبويب التحاليل."},{n:"2",title:"تحليل بالذكاء الاصطناعي",desc:"6 أساتذة يحللون مع السياق التاريخي."},{n:"3",title:"غذاء مخصص",desc:"أطعمة وكميات وتوقيت دقيق لك."},{n:"4",title:"وصفات الشيف",desc:"شيف عالمي ذكي يبتكر وصفات علاجية لذيذة."}],startBtn:"ابدأي: أدخلي نتائج التحاليل ←",disclaimer:"⚕️ للأغراض التعليمية فقط. استشيري دائماً طبيبك.",recentHistory:"الجلسات الأخيرة",noHistory:"لا يوجد سجل — أدخلي نتائج تحاليلك لتبدأي.",viewHistory:"عرض الكل ←"},
+    tests:{title:"نتائج التحاليل المخبرية",subtitle:"أدخلي القيم من تقرير التحاليل.",analyzeBtn:"تحليل مع الفريق الطبي ←",analyzing:"جاري التحليل… 6 أساتذة يراجعون",tip:"💡 كثرة القيم = تحليل أدق وأكثر تخصيصاً.",clearBtn:"مسح",range:"المعدل الطبيعي"},
+    analysis:{title:"تقرير التحليل الطبي",runFirst:"أدخلي نتائج التحاليل ثم اضغطي تحليل.",overall:"الحالة العامة",urgent:"⚠️ تنبيهات عاجلة",conditions:"الحالات المكتشفة",noConditions:"لا توجد حالات مهمة",specialists:"تقارير الأساتذة المتخصصين",vs:"مقارنة بالسابق"},
+    food:{title:"دليلك الغذائي المخصص",runFirst:"أكملي التحليل أولاً.",eat:"✅ تناولي بحرية",limit:"⚠️ تناولي باعتدال",avoid:"❌ تجنبي",qty:"الكمية اليومية",timing:"أفضل توقيت",why:"السبب",timingGuide:"جدول توقيت الوجبات"},
+    meals:{title:"خطة وجبات الشيف الذكي",sub:"مطبخ علاجي من إبداع شيفك العالمي الذكي",runFirst:"أكملي التحليل أولاً.",genBtn:"أنشئي خطة وجباتي المخصصة 👨‍🍳",genBusy:"شيفك الذكي يبتكر خطة وجباتك…",breakfast:"🌅 الإفطار",lunch:"☀️ الغداء",dinner:"🌙 العشاء",snack:"🍎 الوجبات الخفيفة",prep:"التحضير",servings:"يكفي لـ",ingr:"المكونات",steps:"خطوات التحضير",tip:"سر الشيف",benefits:"الفوائد"},
+    history:{title:"السجل الصحي والاتجاهات",subtitle:"رحلتك الصحية مسجلة عبر الزمن",noHistory:"لا يوجد سجل تحاليل بعد.",sessions:"جلسة",session:"جلسة",loadSession:"تحميل القيم",deleteSession:"حذف",deleteAll:"حذف كل السجل",confirmDelete:"حذف كل السجل؟ لا يمكن التراجع.",trendTitle:"تحليل الاتجاهات بالذكاء الاصطناعي",trendBtn:"تحليل اتجاهاتك الصحية 📈",trendBusy:"جاري تحليل اتجاهاتك…",trendNeed2:"يلزم جلستان على الأقل لتحليل الاتجاهات.",improving:"📈 يتحسن",worsening:"📉 يتراجع",priority:"الأولويات العاجلة",forecast:"التوقعات",trendChart:"مؤشر الصحة عبر الزمن",metricsChart:"اتجاهات المقاييس الرئيسية"},
+    export:{title:"تصدير تقارير PDF",subtitle:"تقارير طبية احترافية جاهزة للطبيب",btn:"📄 PDF",r1:"تقرير التحليل الطبي",r1s:"المؤشر • نتائج الأساتذة • قيم التحاليل",r2:"تقرير الدليل الغذائي",r2s:"الأطعمة المسموحة والمحدودة والممنوعة",r3:"تقرير السجل والاتجاهات",r3s:"كل الجلسات • تحليل الاتجاهات",r4:"تقرير خطة الوجبات",r4s:"وصفات كاملة • مكونات • خطوات",r5:"التقرير الطبي الشامل",r5s:"كل الأقسام مجتمعة — مثالي لزيارات الطبيب",tip:"💡 في نافذة الطباعة، اختاري 'حفظ كـ PDF'.",noData:"لا توجد بيانات للتصدير. أكملي تحليلاً أولاً."},
+    saved:"✓ تم الحفظ في السجل",err:"خطأ — يرجى المحاولة مرة أخرى.",
+  },
+};
+
+const fmtDate = (iso, isAr) => { try { return new Date(iso).toLocaleDateString(isAr?"ar-EG":"en-GB",{day:"numeric",month:"short",year:"numeric"}); } catch { return iso; } };
+
+/* ── PDF Builder (same as before) ── */
+function buildPDF({type,analysis,history,trendReport,meals,vals,lang}) {
+  const isAr=lang==="ar",dir=isAr?"rtl":"ltr";
+  const t=(en,ar)=>isAr?ar:en;
+  const esc=s=>(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  const date=new Date().toLocaleDateString(isAr?"ar-EG":"en-GB",{day:"numeric",month:"long",year:"numeric"});
+  const titles={analysis:t("Medical Analysis Report","تقرير التحليل الطبي"),food:t("Food Guide","الدليل الغذائي"),history:t("Health History & Trends","السجل الصحي"),meals:t("Therapeutic Meal Plan","خطة الوجبات"),full:t("Complete Medical Report","التقرير الطبي الشامل")};
+  const bdg=st=>{const m={normal:["#dcfce7","#166534",t("Normal","طبيعي")],high:["#fef9c3","#854d0e",t("High","مرتفع")],low:["#dbeafe","#1e40af",t("Low","منخفض")],critH:["#fee2e2","#991b1b",t("Crit.HIGH","حرج مرتفع")],critL:["#fee2e2","#991b1b",t("Crit.LOW","حرج منخفض")]}[st];return m?`<span style="background:${m[0]};color:${m[1]};padding:2px 7px;border-radius:9px;font-size:10px;font-weight:700">${m[2]}</span>`:""};
+  const pf=(label,val)=>val?`<div style="font-size:11px"><span style="color:#4b6459;display:block;font-size:10px">${esc(label)}</span><strong style="color:#166534">${esc(val)}</strong></div>`:"";
+
+  const css=`@import url('https://fonts.googleapis.com/css2?family=Noto+Sans:wght@400;700;900&family=Noto+Sans+Arabic:wght@400;700;900&display=swap');
+*{box-sizing:border-box;margin:0;padding:0}body{font-family:'Noto Sans','Noto Sans Arabic',Arial,sans-serif;direction:${dir};color:#1a2e1c;background:#fff;font-size:13px;line-height:1.6}.page{max-width:760px;margin:0 auto;padding:28px 32px}
+.hdr{background:#166534;color:#fff;border-radius:10px;padding:18px 22px;margin-bottom:18px;display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}.logo{font-size:20px;font-weight:900}.logo span{font-size:11px;display:block;font-weight:400;opacity:.8;margin-top:2px}.meta{text-align:${isAr?"left":"right"};font-size:11px;opacity:.9}.meta strong{display:block;font-size:13px;font-weight:700;margin-bottom:2px}
+.pat{background:#f0fdf4;border:1px solid #86efac;border-radius:8px;padding:9px 13px;margin-bottom:14px;display:flex;flex-wrap:wrap;gap:12px}
+.sec{margin-bottom:20px}.st{font-size:14px;font-weight:800;color:#166534;border-${isAr?"right":"left"}:4px solid #166534;padding-${isAr?"right":"left"}:10px;margin-bottom:9px}
+table{width:100%;border-collapse:collapse;margin-bottom:11px;font-size:12px}th{background:#166534;color:#fff;padding:6px 9px;font-weight:700;font-size:10px;text-align:${isAr?"right":"left"}}td{padding:5px 9px;border-bottom:1px solid #e5e7eb}tr:nth-child(even) td{background:#f9fafb}
+.spec{border:1px solid #d1fae5;border-radius:7px;margin-bottom:9px;overflow:hidden}.spec-h{background:#f0fdf4;padding:6px 11px;font-weight:700;color:#166534;font-size:12px}.spec-b{padding:8px 11px}
+.fi{background:#f9fafb;border:1px solid #e5e7eb;border-radius:6px;padding:7px 10px;margin-bottom:6px}
+.mc{border:1px solid #e5e7eb;border-radius:7px;margin-bottom:12px;overflow:hidden}.mh{background:#b45309;color:#fff;padding:8px 13px;font-weight:800;font-size:12px}.mb{padding:11px 13px}
+.pb{page-break-before:always}.footer{border-top:1px solid #d1fae5;margin-top:22px;padding-top:9px;font-size:10px;color:#6b7280;text-align:center}
+@media print{body{-webkit-print-color-adjust:exact;print-color-adjust:exact}@page{size:A4;margin:1.2cm}.page{padding:0}}`;
+
+  const patBlock=`<div class="pat">${pf(t("Age","العمر"),vals.age?`${vals.age} ${t("yrs","سنة")}`:"")}${pf(t("Gender","الجنس"),vals.gender?(vals.gender.toUpperCase()==="F"?t("Female","أنثى"):t("Male","ذكر")):"")}${pf(t("Weight","الوزن"),vals.weight?`${vals.weight} kg`:"")}${pf(t("Height","الطول"),vals.height?`${vals.height} cm`:"")}${pf(t("Waist","الخصر"),vals.waist?`${vals.waist} cm`:"")}</div>`;
+
+  const labSec=()=>{let h=`<div class="sec"><div class="st">${t("Laboratory Results","نتائج التحاليل")}</div><table><thead><tr><th>${t("Test","الاختبار")}</th><th>${t("Value","القيمة")}</th><th>${t("Normal Range","المعدل الطبيعي")}</th><th>${t("Status","الحالة")}</th></tr></thead><tbody>`;["diabetes","kidney","heart","bp","liver","blood","minerals","thyroid"].forEach(cat=>{const ct=TESTS.filter(tt=>tt.cat===cat&&vals[tt.key]!==undefined&&vals[tt.key]!=="");if(!ct.length)return;h+=`<tr><td colspan="4" style="background:#f0fdf4;font-weight:800;color:#166534;font-size:10px">${cat}</td></tr>`;ct.forEach(tt=>{const st=getStatus(tt,vals[tt.key]),abn=st!=="normal"&&st!=="empty";h+=`<tr><td style="font-weight:600">${esc(t(tt.en,tt.ar))}</td><td style="font-weight:700;color:${abn?"#dc2626":"#1a2e1c"}">${esc(vals[tt.key])} <span style="color:#6b7280;font-size:10px">${esc(tt.unit)}</span></td><td style="color:#6b7280;font-size:10px">${esc(tt.range)}</td><td>${bdg(st)}</td></tr>`;});});return h+`</tbody></table></div>`;};
+
+  const anaSec=()=>{if(!analysis)return"";const s=OS[analysis.overallStatus]||OS.good;let h=`<div style="background:${s.bg};border-radius:10px;padding:14px 18px;margin-bottom:13px;display:flex;align-items:center;gap:16px"><div style="font-size:42px;font-weight:900;color:${s.text};line-height:1">${analysis.overallScore}<div style="font-size:9px;opacity:.7">/100</div></div><div><div style="font-size:16px;font-weight:800;color:${s.text}">${t(s.lbl.en,s.lbl.ar)}</div><div style="font-size:10px;color:${s.text};opacity:.8">${t("Overall Health Score","مؤشر الصحة العام")}</div></div></div>`;if(analysis.urgentAlerts?.length>0){h+=`<div style="background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:9px 13px;margin-bottom:11px"><div style="font-weight:700;color:#dc2626;margin-bottom:5px">⚠️ ${t("Urgent Alerts","تنبيهات عاجلة")}</div>`;analysis.urgentAlerts.forEach(a=>{h+=`<div style="color:#991b1b;font-size:11px;margin-bottom:2px">• ${esc(t(a.en,a.ar))}</div>`;});h+=`</div>`;}if(analysis.conditions?.length>0){h+=`<div class="sec"><div class="st">${t("Detected Conditions","الحالات المكتشفة")}</div><div style="display:flex;flex-wrap:wrap;gap:5px">`;analysis.conditions.forEach(c=>{const[bg,col]=c.severity==="severe"?["#fee2e2","#dc2626"]:c.severity==="moderate"?["#fef3c7","#b45309"]:["#dcfce7","#166534"];h+=`<span style="background:${bg};color:${col};border-radius:18px;padding:3px 9px;font-size:11px;font-weight:700">${esc(c.icon)} ${esc(t(c.nameEn,c.nameAr))}</span>`;});h+=`</div></div>`;}h+=`<div class="sec"><div class="st">${t("Specialist Reports","تقارير الأساتذة")}</div>`;Object.entries(analysis.specialists||{}).forEach(([key,sp])=>{h+=`<div class="spec"><div class="spec-h">${esc(isAr?SPEC_NAMES.ar[key]:SPEC_NAMES.en[key])} — ${esc(t(sp.statusEn,sp.statusAr))}</div><div class="spec-b"><p style="color:#374151;font-size:11px;margin-bottom:6px;line-height:1.7">${esc(t(sp.findingsEn,sp.findingsAr))}</p><ol style="padding-${isAr?"right":"left"}:14px;margin:0">`;(isAr?sp.recommendationsAr:sp.recommendationsEn)?.forEach(r=>{h+=`<li style="color:#4b6459;font-size:11px;margin-bottom:3px">${esc(r)}</li>`;});h+=`</ol></div></div>`;});return h+`</div>`;};
+
+  const foodSec=()=>{if(!analysis?.foodGuide)return"";const{eat,limit,avoid}=analysis.foodGuide;const fi=(f,bg,bc)=>`<div class="fi" style="background:${bg};border-color:${bc}"><div style="font-weight:700;font-size:11px;margin-bottom:3px">${esc(t(f.foodEn,f.foodAr))}</div><div style="display:flex;flex-wrap:wrap;gap:3px">${t(f.quantityEn,f.quantityAr)?`<span style="background:#fff;border:1px solid #d1d5db;border-radius:5px;padding:1px 5px;font-size:10px"><b style="color:#166534">${t("Amount","الكمية")}:</b> ${esc(t(f.quantityEn,f.quantityAr))}</span>`:""}${t(f.timingEn,f.timingAr)?`<span style="background:#fff;border:1px solid #d1d5db;border-radius:5px;padding:1px 5px;font-size:10px"><b style="color:#166534">${t("When","التوقيت")}:</b> ${esc(t(f.timingEn,f.timingAr))}</span>`:""}${t(f.reasonEn,f.reasonAr)?`<span style="background:#fff;border:1px solid #d1d5db;border-radius:5px;padding:1px 5px;font-size:10px"><b style="color:#166534">${t("Why","السبب")}:</b> ${esc(t(f.reasonEn,f.reasonAr))}</span>`:""}</div></div>`;let h="";if(analysis.mealTimingEn||analysis.mealTimingAr)h+=`<div style="background:#fef3c7;border:1px solid #fde68a;border-radius:7px;padding:9px 12px;margin-bottom:11px;font-size:11px;color:#78350f"><b style="color:#b45309">🕐 ${t("Meal Timing Guide","جدول توقيت الوجبات")}</b><br>${esc(t(analysis.mealTimingEn,analysis.mealTimingAr))}</div>`;if(eat?.length>0){h+=`<div class="sec"><div class="st" style="color:#16a34a;border-color:#16a34a">✅ ${t("Eat Freely","تناولي بحرية")} (${eat.length})</div>`;eat.forEach(f=>{h+=fi(f,"#f0fdf4","#86efac");});h+=`</div>`;}if(limit?.length>0){h+=`<div class="sec"><div class="st" style="color:#d97706;border-color:#d97706">⚠️ ${t("In Moderation","باعتدال")} (${limit.length})</div>`;limit.forEach(f=>{h+=fi(f,"#fffbeb","#fde68a");});h+=`</div>`;}if(avoid?.length>0){h+=`<div class="sec"><div class="st" style="color:#dc2626;border-color:#dc2626">❌ ${t("Avoid","تجنبي")} (${avoid.length})</div>`;avoid.forEach(f=>{h+=fi(f,"#fef2f2","#fecaca");});h+=`</div>`;}return h;};
+
+  const mealsSec=()=>{if(!meals)return"";const defs=[{key:"breakfast",en:"Breakfast",ar:"الإفطار"},{key:"lunch",en:"Lunch",ar:"الغداء"},{key:"dinner",en:"Dinner",ar:"العشاء"},{key:"snack",en:"Snacks",ar:"الوجبات الخفيفة"}];let h="";defs.forEach(({key,en:en2,ar:ar2})=>{const m=meals[key];if(!m)return;h+=`<div class="mc"><div class="mh">${t(en2,ar2)}</div><div class="mb"><div style="font-size:13px;font-weight:800;margin-bottom:2px">${esc(t(m.nameEn,m.nameAr))}</div><div style="color:#4b6459;font-size:10px;margin-bottom:7px">${esc(t(m.descEn,m.descAr))}</div>`;if(m.ingredients?.length>0){h+=`<table><thead><tr><th>${t("Ingredient","المكون")}</th><th>${t("Qty","الكمية")}</th></tr></thead><tbody>`;m.ingredients.forEach(i=>{h+=`<tr><td>${esc(t(i.itemEn,i.itemAr))}</td><td style="font-weight:700;color:#b45309">${esc(i.qty)}</td></tr>`;});h+=`</tbody></table>`;}const steps=isAr?m.stepsAr:m.stepsEn;if(steps?.length>0){h+=`<ol style="padding-${isAr?"right":"left"}:15px;font-size:11px">`;steps.forEach(s=>{h+=`<li style="margin-bottom:4px">${esc(s)}</li>`;});h+=`</ol>`;}if(m.chefTipEn||m.chefTipAr)h+=`<div style="background:#fef3c7;border:1px solid #fde68a;border-radius:5px;padding:6px 9px;margin:6px 0;font-size:10px">✨ <b>${t("Chef's Secret","سر الشيف")}:</b> ${esc(t(m.chefTipEn,m.chefTipAr))}</div>`;h+=`</div></div>`;});return h;};
+
+  const histSec=()=>{if(!history?.length)return"";const sc=s=>s>=80?"#16a34a":s>=60?"#d97706":"#dc2626";let h=`<div class="sec"><div class="st">${t("Session History","سجل الجلسات")} (${history.length})</div><table><thead><tr><th>${t("Date","التاريخ")}</th><th>${t("Score","المؤشر")}</th><th>${t("Status","الحالة")}</th><th>FBG</th><th>HbA1c</th><th>BP</th><th>LDL</th></tr></thead><tbody>`;[...history].reverse().forEach(r=>{const s2=OS[r.status]||OS.good,bp=r.vals?.sbp&&r.vals?.dbp?`${r.vals.sbp}/${r.vals.dbp}`:r.vals?.sbp||"—";h+=`<tr><td style="font-size:10px">${new Date(r.date).toLocaleDateString(isAr?"ar-EG":"en-GB",{day:"numeric",month:"short",year:"numeric"})}</td><td><span style="font-weight:900;font-size:14px;color:${sc(r.score)}">${r.score}</span></td><td style="font-weight:700;font-size:10px;color:${sc(r.score)}">${t(s2.lbl.en,s2.lbl.ar)}</td><td>${r.vals?.fbg||"—"}</td><td>${r.vals?.hba1c||"—"}</td><td>${bp}</td><td>${r.vals?.ldl||"—"}</td></tr>`;});h+=`</tbody></table></div>`;if(trendReport){const tc={improving:"#f0fdf4",worsening:"#fef2f2",stable:"#eff6ff",mixed:"#fefce8"}[trendReport.overallTrend]||"#f0fdf4";h+=`<div class="sec"><div class="st">${t("AI Trend Analysis","تحليل الاتجاهات")}</div><div style="background:${tc};border-radius:8px;padding:9px 12px;margin-bottom:9px"><div style="font-weight:800;font-size:13px">${esc(t(trendReport.overallTrendLabelEn,trendReport.overallTrendLabelAr))}</div><div style="font-size:11px;margin-top:2px;opacity:.9">${esc(t(trendReport.summaryEn,trendReport.summaryAr))}</div></div>`;const acts=isAr?trendReport.priorityActionsAr:trendReport.priorityActionsEn;if(acts?.length>0){h+=`<div><b style="font-size:11px">🎯 ${t("Priority Actions","الأولويات")}</b><ol style="padding-${isAr?"right":"left"}:14px;font-size:11px;margin-top:4px">`;acts.forEach(a=>{h+=`<li style="margin-bottom:3px">${esc(a)}</li>`;});h+=`</ol></div>`;}h+=`</div>`;}return h;};
+
+  let body="";
+  if(type==="analysis"||type==="full")body+=labSec()+anaSec();
+  if(type==="food"||type==="full")body+=(type==="full"?`<div class="pb"></div>`:"")+foodSec();
+  if(type==="meals"||type==="full")body+=(type==="full"?`<div class="pb"></div>`:"")+mealsSec();
+  if(type==="history"||type==="full")body+=(type==="full"?`<div class="pb"></div>`:"")+histSec();
+
+  return `<!DOCTYPE html><html dir="${dir}" lang="${isAr?"ar":"en"}"><head><meta charset="UTF-8"><title>${esc(titles[type]||"HealthGuard")}</title><style>${css}</style></head><body><div class="page"><div class="hdr"><div class="logo">🩺 ${t("HealthGuard","حارس الصحة")}<span>${t("AI Medical & Nutrition Assistant","المساعد الطبي والغذائي الذكي")}</span></div><div class="meta"><strong>${esc(titles[type])}</strong>${t("Generated","تاريخ الإصدار")}: ${date}</div></div>${patBlock}${body}<div class="footer">${t("This report is generated by HealthGuard AI for informational purposes to support your physician. It does not replace professional medical advice.","تم إنشاء هذا التقرير بواسطة حارس الصحة للذكاء الاصطناعي لأغراض إعلامية. لا يُغني عن الاستشارة الطبية المتخصصة.")}<br><br>HealthGuard © ${new Date().getFullYear()}</div></div><script>window.onload=()=>{setTimeout(()=>window.print(),700)}<\/script></body></html>`;
+}
+
+/* ── Sparkline ── */
+function Sparkline({values,color="#166534",w=120,h=40}){
+  const nums=(values||[]).map(Number).filter(n=>!isNaN(n));
+  if(nums.length<2)return <span style={{fontSize:11,color:"#9ca3af"}}>—</span>;
+  const min=Math.min(...nums),max=Math.max(...nums),range=max-min||1,p=4;
+  const pts=nums.map((v,i)=>`${(p+(i/(nums.length-1))*(w-p*2)).toFixed(1)},${(h-p-((v-min)/range)*(h-p*2)).toFixed(1)}`).join(" ");
+  const[lx,ly]=pts.split(" ").pop().split(",");
+  const[fx,fy]=pts.split(" ")[0].split(",");
+  return <svg width={w} height={h} style={{overflow:"visible",display:"block"}}><polyline points={pts} fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"/><circle cx={lx} cy={ly} r={3.5} fill={color}/><circle cx={fx} cy={fy} r={2} fill={color} opacity={0.35}/></svg>;
+}
+
+function ScoreGauge({score,color}){
+  const r=42,cx=56,cy=56,sw=9,circ=Math.PI*r;
+  return <svg width={112} height={64} viewBox="0 0 112 64"><path d={`M ${cx-r},${cy} A ${r},${r} 0 0 1 ${cx+r},${cy}`} fill="none" stroke="#e5e7eb" strokeWidth={sw} strokeLinecap="round"/><path d={`M ${cx-r},${cy} A ${r},${r} 0 0 1 ${cx+r},${cy}`} fill="none" stroke={color} strokeWidth={sw} strokeLinecap="round" strokeDasharray={circ} strokeDashoffset={circ*(1-score/100)} style={{transition:"stroke-dashoffset 1s ease"}}/><text x={cx} y={cy-2} textAnchor="middle" fontSize={22} fontWeight="900" fill={color}>{score}</text><text x={cx} y={cy+12} textAnchor="middle" fontSize={10} fill="#9ca3af">/100</text></svg>;
+}
+
+/* ══ MAIN APP ══ */
+function App() {
+  const [lang,        setLang]        = useState("ar");
+  const [tab,         setTab]         = useState("home");
+  const [vals,        setVals]        = useState({});
+  const [openCats,    setOpenCats]    = useState({body:true,diabetes:true});
+  const [openSpec,    setOpenSpec]    = useState({});
+  const [openSess,    setOpenSess]    = useState({});
+  const [analyzing,   setAnalyzing]   = useState(false);
+  const [genMeals,    setGenMeals]    = useState(false);
+  const [genTrend,    setGenTrend]    = useState(false);
+  const [analysis,    setAnalysis]    = useState(null);
+  const [meals,       setMeals]       = useState(null);
+  const [trendReport, setTrendReport] = useState(null);
+  const [history,     setHistory]     = useState([]);
+  const [savedMsg,    setSavedMsg]    = useState("");
+  const [error,       setError]       = useState("");
+  const [showExport,  setShowExport]  = useState(false);
+  const [exportMsg,   setExportMsg]   = useState("");
+  const [clearKey,    setClearKey]    = useState(0);
+
+  const tr=T[lang],isAr=lang==="ar",dir=isAr?"rtl":"ltr";
+  const txt=(en,ar)=>isAr?ar:en;
+
+  const C={bg:"#0c1f18",bgCard:"#fff",bgSec:"#f0fdf4",accent:"#166534",accentMid:"#15803d",gold:"#b45309",goldLight:"#fef3c7",tPrim:"#1a2e1c",tSec:"#4b6459",border:"#d1fae5",success:"#16a34a",warn:"#d97706",danger:"#dc2626",navBg:"#052e16",navActive:"#22c55e",imp:"#15803d",wors:"#dc2626",sta:"#6b7280"};
+  const card={background:C.bgCard,borderRadius:14,border:`1px solid ${C.border}`,padding:"15px 17px",marginBottom:11};
+  const sclr=s=>s>=80?C.success:s>=60?C.warn:C.danger;
+
+  useEffect(()=>{
+    document.documentElement.lang=isAr?"ar":"en";
+    document.documentElement.dir=isAr?"rtl":"ltr";
+  },[lang]);
+
+  useEffect(()=>{
+    Stor.load().then(records=>{
+      setHistory(records);
+      if(records.length>0){const last=records[records.length-1];setAnalysis(last.analysis);setVals(last.vals||{});}
+      setTimeout(()=>window.__hideSplash&&window.__hideSplash(),800);
+    });
+  },[]);
+
+  const histCtx=useCallback(()=>{
+    if(!history.length)return"";
+    const rows=history.slice(-5).map(r=>`  [${fmtDate(r.date,false)}] Score=${r.score}: ${TREND_METRICS.map(m=>r.vals?.[m.key]?`${m.en}=${r.vals[m.key]}`:null).filter(Boolean).join(", ")}`).join("\n");
+    return `\n\nHISTORICAL DATA (last ${Math.min(history.length,5)} sessions, oldest→newest):\n${rows}\nCompare and note trends.`;
+  },[history]);
+
+  const saveRecord=useCallback(async(res,curVals)=>{
+    const rec={id:Date.now(),date:new Date().toISOString(),vals:{...curVals},analysis:res,score:res.overallScore,status:res.overallStatus};
+    const updated=[...history,rec].slice(-MAX_REC);
+    setHistory(updated);await Stor.save(updated);
+    setSavedMsg(tr.saved);setTimeout(()=>setSavedMsg(""),3000);
+  },[history,tr.saved]);
+
+  const analyze=useCallback(async()=>{
+    setAnalyzing(true);setError("");setMeals(null);
+    const lines=[];
+    BODY.forEach(b=>{if(vals[b.key])lines.push(`${b.en}: ${vals[b.key]} ${b.unit}`);});
+    TESTS.forEach(t=>{if(vals[t.key]!==undefined&&vals[t.key]!=="")lines.push(`${t.en}: ${vals[t.key]} ${t.unit}`);});
+    if(lines.length<2){setError("Please enter at least some test values.");setAnalyzing(false);return;}
+    try{const result=await callClaude(SYS_ORCH,`Patient lab results:\n${lines.join("\n")}${histCtx()}`,4000);setAnalysis(result);await saveRecord(result,vals);setTab("analysis");}
+    catch(e){setError(tr.err+" "+e.message);}
+    setAnalyzing(false);
+  },[vals,histCtx,saveRecord,tr]);
+
+  const generateMeals=useCallback(async()=>{
+    if(!analysis)return;setGenMeals(true);setError("");
+    const eatList=analysis.foodGuide?.eat?.map(f=>txt(f.foodEn,f.foodAr)).join(", ")||"";
+    const conds=analysis.conditions?.map(c=>txt(c.nameEn,c.nameAr)).join(", ")||"";
+    try{const result=await callClaude(SYS_CHEF,`Conditions: ${conds}\nAllowed foods: ${eatList}\nMeal timing: ${txt(analysis.mealTimingEn,analysis.mealTimingAr)}`,3500);setMeals(result);setTab("meals");}
+    catch(e){setError(tr.err+" "+e.message);}
+    setGenMeals(false);
+  },[analysis,lang]);
+
+  const analyzeTrends=useCallback(async()=>{
+    if(history.length<2)return;setGenTrend(true);setError("");
+    const rows=history.map(r=>`[${fmtDate(r.date,false)}] Score=${r.score}/100: ${Object.entries(r.vals||{}).filter(([,v])=>v).map(([k,v])=>{const t=TESTS.find(x=>x.key===k);return t?`${t.en}=${v} ${t.unit}`:null;}).filter(Boolean).join(", ")}`).join("\n");
+    try{const result=await callClaude(SYS_TREND,`Patient history (${history.length} sessions):\n${rows}`,2500);setTrendReport(result);}
+    catch(e){setError(tr.err+" "+e.message);}
+    setGenTrend(false);
+  },[history]);
+
+  const restoreSession=useCallback((rec)=>{setVals(rec.vals||{});setAnalysis(rec.analysis);setMeals(null);setTab("tests");},[]);
+  const deleteSession =useCallback(async(id)=>{const u=history.filter(r=>r.id!==id);setHistory(u);await Stor.save(u);},[history]);
+  const deleteAll     =useCallback(async()=>{if(!window.confirm(tr.history.confirmDelete))return;setHistory([]);setTrendReport(null);await Stor.clear();},[tr]);
+
+  const printReport=useCallback((type)=>{
+    if(!analysis&&type!=="history"){setExportMsg(tr.export.noData);setTimeout(()=>setExportMsg(""),3000);return;}
+    if(type==="history"&&!history.length){setExportMsg(tr.export.noData);setTimeout(()=>setExportMsg(""),3000);return;}
+    try{const html=buildPDF({type,analysis,history,trendReport,meals,vals,lang});const w=window.open("","_blank","width=900,height=750");if(!w){setExportMsg("Popup blocked — allow popups for this site.");return;}w.document.write(html);w.document.close();setExportMsg("");}
+    catch(e){setExportMsg("Error: "+e.message);}
+  },[analysis,history,trendReport,meals,vals,lang,tr]);
+
+  /* ── UI helpers ── */
+  const Btn=(bg,primary,disabled)=>({background:disabled?"#9ca3af":bg,color:"#fff",border:"none",borderRadius:10,padding:primary?"12px 16px":"7px 13px",fontWeight:700,fontSize:primary?13:11,cursor:disabled?"not-allowed":"pointer",width:primary?"100%":"auto"});
+  const inp={width:"100%",boxSizing:"border-box",background:"#fff",border:"1.5px solid #d1fae5",borderRadius:8,padding:"8px 10px",fontSize:14,color:C.tPrim,outline:"none",fontFamily:"inherit"};
+
+  function CatBlock({catKey,children}){
+    const lbl=CATS[catKey],open=openCats[catKey];
+    return <div style={{...card,padding:0,overflow:"hidden"}}>
+      <button onClick={()=>setOpenCats(p=>({...p,[catKey]:!p[catKey]}))} style={{width:"100%",background:C.bgSec,border:"none",padding:"11px 15px",cursor:"pointer",display:"flex",alignItems:"center",gap:9,textAlign:isAr?"right":"left"}}>
+        <span style={{fontSize:18}}>{lbl.icon}</span>
+        <span style={{fontWeight:700,color:C.accent,fontSize:14,flex:1}}>{txt(lbl.en,lbl.ar)}</span>
+        <span style={{color:C.tSec,fontSize:12}}>{open?"▲":"▼"}</span>
+      </button>
+      {open&&<div style={{padding:"11px 15px"}}>{children}</div>}
+    </div>;
+  }
+
+  function Chip({label,val,color}){if(!val)return null;return <div style={{background:"#f9fafb",border:"1px solid #e5e7eb",borderRadius:6,padding:"2px 8px",fontSize:11}}><span style={{color,fontWeight:700}}>{label}: </span><span style={{color:C.tPrim}}>{val}</span></div>;}
+  function Empty({msg,btn,onBtn}){return <div style={{textAlign:"center",padding:"48px 16px"}}><div style={{fontSize:50,marginBottom:8}}>🩺</div><p style={{color:C.tSec,marginBottom:14,fontSize:13,lineHeight:1.6}}>{msg}</p>{btn&&<button onClick={onBtn} style={Btn(C.accent,true)}>{btn}</button>}</div>;}
+  function Spin({sm}){const sz=sm?18:28;return <div style={{width:sz,height:sz,border:`3px solid ${C.border}`,borderTop:`3px solid ${C.accent}`,borderRadius:"50%",animation:"hgspin .8s linear infinite",margin:"0 auto"}}/>;}
+  function Delta({curr,prev}){if(curr==null||prev==null)return null;const d=parseFloat(curr)-parseFloat(prev);return <span style={{fontSize:10,color:d>0?C.danger:d<0?C.success:C.sta,fontWeight:700,marginInlineStart:4}}>{d>0?"▲":"▼"} {Math.abs(d).toFixed(1)}</span>;}
+
+  function ExportModal(){
+    const reports=[
+      {type:"analysis",icon:"📊",label:tr.export.r1,sub:tr.export.r1s,color:C.accent},
+      {type:"food",    icon:"🥗",label:tr.export.r2,sub:tr.export.r2s,color:C.accentMid},
+      {type:"history", icon:"📈",label:tr.export.r3,sub:tr.export.r3s,color:"#0369a1"},
+      {type:"meals",   icon:"👨‍🍳",label:tr.export.r4,sub:tr.export.r4s,color:C.gold},
+      {type:"full",    icon:"📋",label:tr.export.r5,sub:tr.export.r5s,color:"#7c3aed"},
+    ];
+    return <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.75)",zIndex:300,display:"flex",alignItems:"flex-end",justifyContent:"center"}} onClick={e=>{if(e.target===e.currentTarget)setShowExport(false);}}>
+      <div style={{background:"#fff",borderRadius:"20px 20px 0 0",padding:"18px 14px 32px",width:"100%",maxWidth:480,maxHeight:"88vh",overflowY:"auto"}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
+          <div><div style={{fontSize:16,fontWeight:800,color:C.tPrim}}>{tr.export.title}</div><div style={{fontSize:11,color:C.tSec}}>{tr.export.subtitle}</div></div>
+          <button onClick={()=>setShowExport(false)} style={{background:"#f3f4f6",border:"none",borderRadius:"50%",width:30,height:30,fontSize:15,cursor:"pointer",color:C.tSec}}>✕</button>
+        </div>
+        <div style={{background:C.goldLight,borderRadius:8,padding:"7px 11px",marginBottom:11,fontSize:11,color:"#78350f",border:`1px solid #fde68a`}}>{tr.export.tip}</div>
+        {exportMsg&&<div style={{background:"#fee2e2",color:C.danger,padding:"7px 11px",borderRadius:7,marginBottom:9,fontSize:11,fontWeight:600}}>{exportMsg}</div>}
+        <div style={{display:"flex",flexDirection:"column",gap:8}}>
+          {reports.map(r=><button key={r.type} onClick={()=>printReport(r.type)} style={{background:"#fff",border:`1.5px solid ${r.color}`,borderRadius:10,padding:"11px 14px",cursor:"pointer",display:"flex",alignItems:"center",gap:10,textAlign:isAr?"right":"left",width:"100%"}}>
+            <span style={{fontSize:26,flexShrink:0}}>{r.icon}</span>
+            <div style={{flex:1}}><div style={{fontSize:13,fontWeight:700,color:r.color}}>{r.label}</div><div style={{fontSize:10,color:C.tSec,marginTop:1}}>{r.sub}</div></div>
+            <span style={{background:r.color,color:"#fff",borderRadius:7,padding:"3px 10px",fontSize:10,fontWeight:700,flexShrink:0}}>PDF →</span>
+          </button>)}
+        </div>
+      </div>
+    </div>;
+  }
+
+  /* ══ HOME ══ */
+  function HomeTab(){
+    const recent=[...history].reverse().slice(0,3);
+    const scores=history.map(r=>r.score);
+    return <div>
+      <div style={{background:`linear-gradient(135deg,${C.accent},#0f4c25)`,borderRadius:18,padding:"24px 20px",marginBottom:12,color:"#fff",textAlign:"center"}}>
+        <div style={{fontSize:44,marginBottom:5}}>🩺</div>
+        <h2 style={{margin:"0 0 6px",fontSize:20,fontWeight:800}}>{tr.home.welcome}</h2>
+        <p style={{margin:0,opacity:.88,fontSize:13,lineHeight:1.6}}>{tr.home.subtitle}</p>
+      </div>
+      {analysis?<div style={{...card,display:"flex",alignItems:"center",gap:13,flexWrap:"wrap"}}>
+        {(()=>{const s=OS[analysis.overallStatus]||OS.good;return<><ScoreGauge score={analysis.overallScore} color={sclr(analysis.overallScore)}/><div style={{flex:1}}>
+          <div style={{fontSize:11,color:C.tSec,marginBottom:2}}>{tr.analysis.overall}</div>
+          <div style={{fontSize:16,fontWeight:800,color:s.bg}}>{txt(s.lbl.en,s.lbl.ar)}</div>
+          {scores.length>=2&&<div style={{fontSize:11,color:C.tSec,marginTop:2}}>{tr.analysis.vs}: {scores[scores.length-2]}→{scores[scores.length-1]} {scores[scores.length-1]>scores[scores.length-2]?"📈":"📉"}</div>}
+          <div style={{display:"flex",gap:6,marginTop:8,flexWrap:"wrap"}}>
+            <button onClick={()=>setTab("analysis")} style={Btn(C.accent)}>📊</button>
+            <button onClick={()=>setTab("history")}  style={Btn(C.gold)}>📈 {history.length}</button>
+            <button onClick={()=>setShowExport(true)} style={Btn("#7c3aed")}>📄 PDF</button>
+          </div>
+        </div></>;})()}
+      </div>:<div style={{...card,textAlign:"center"}}><div style={{color:C.tSec,marginBottom:11,fontSize:13}}>{tr.home.noHistory}</div><button onClick={()=>setTab("tests")} style={Btn(C.accent,true)}>{tr.home.startBtn}</button></div>}
+      {scores.length>=2&&<div style={{...card,padding:"13px 16px"}}>
+        <div style={{fontWeight:700,color:C.tPrim,fontSize:13,marginBottom:7}}>📈 {tr.history.trendChart}</div>
+        <Sparkline values={scores} color={sclr(scores[scores.length-1])} w={250} h={44}/>
+        <div style={{display:"flex",justifyContent:"space-between",marginTop:3,fontSize:10,color:C.tSec}}><span>{fmtDate(history[0].date,isAr)}</span><span>{fmtDate(history[history.length-1].date,isAr)}</span></div>
+      </div>}
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:9,marginBottom:12}}>
+        {tr.home.steps.map((s,i)=><div key={i} style={{...card,padding:"12px 14px",marginBottom:0,borderTop:`3px solid ${C.accentMid}`}}>
+          <div style={{fontSize:20,fontWeight:900,color:C.accentMid,marginBottom:2}}>{s.n}</div>
+          <div style={{fontWeight:700,color:C.tPrim,fontSize:12,marginBottom:2}}>{s.title}</div>
+          <div style={{color:C.tSec,fontSize:11,lineHeight:1.5}}>{s.desc}</div>
+        </div>)}
+      </div>
+      {recent.length>0&&<div style={{...card}}>
+        <div style={{fontWeight:700,color:C.tPrim,marginBottom:8,display:"flex",justifyContent:"space-between",alignItems:"center",fontSize:13}}>
+          <span>📅 {tr.home.recentHistory}</span>
+          <button onClick={()=>setTab("history")} style={{background:"none",border:"none",color:C.accent,fontSize:11,cursor:"pointer",fontWeight:700}}>{tr.home.viewHistory}</button>
+        </div>
+        {recent.map((r,i)=>{const s=OS[r.status]||OS.good;return<div key={i} style={{display:"flex",alignItems:"center",gap:9,padding:"7px 0",borderBottom:i<recent.length-1?`1px solid ${C.border}`:"none"}}>
+          <div style={{width:34,height:34,borderRadius:"50%",background:s.bg,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}}><span style={{fontSize:12,fontWeight:900,color:s.text}}>{r.score}</span></div>
+          <div style={{flex:1}}><div style={{fontSize:12,fontWeight:600,color:C.tPrim}}>{txt(s.lbl.en,s.lbl.ar)}</div><div style={{fontSize:10,color:C.tSec}}>{fmtDate(r.date,isAr)}</div></div>
+        </div>;})}
+      </div>}
+      <div style={{background:C.goldLight,borderRadius:9,padding:"9px 12px",fontSize:12,color:"#78350f",lineHeight:1.6,border:`1px solid #fde68a`}}>{tr.home.disclaimer}</div>
+    </div>;
+  }
+
+  /* ══ TESTS ══ */
+  function TestsTab(){
+    const prevVals=history.length>0?history[history.length-1].vals:{};
+    return <div>
+      <div style={{...card,background:C.accent,color:"#fff",textAlign:"center"}}><h2 style={{margin:"0 0 3px",fontSize:17}}>{tr.tests.title}</h2><p style={{margin:0,opacity:.85,fontSize:12}}>{tr.tests.subtitle}</p></div>
+      {history.length>0&&<div style={{background:"#eff6ff",borderRadius:9,padding:"7px 12px",marginBottom:10,fontSize:12,color:"#1e40af",border:"1px solid #bfdbfe"}}>📅 {tr.analysis.vs} — {fmtDate(history[history.length-1].date,isAr)}</div>}
+      <div style={{background:C.goldLight,borderRadius:9,padding:"8px 12px",marginBottom:11,fontSize:12,color:"#78350f"}}>{tr.tests.tip}</div>
+      <CatBlock catKey="body"><div key={clearKey} style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>{BODY.map(b=><div key={b.key}><label style={{display:"block",fontSize:11,color:C.tSec,marginBottom:2}}>{txt(b.en,b.ar)} ({b.unit})</label><input defaultValue={vals[b.key]||""} onBlur={e=>setVals(p=>({...p,[b.key]:e.target.value}))} placeholder={b.placeholder} style={inp}/></div>)}</div></CatBlock>
+      {["diabetes","kidney","heart","bp","liver","blood","minerals","thyroid"].map(cat=><CatBlock key={cat} catKey={cat}>
+        {TESTS.filter(t=>t.cat===cat).map(t=>{
+          const st=getStatus(t,vals[t.key]||""),sc=SS[st],pv=prevVals[t.key];
+          const bc=st==="critH"||st==="critL"?C.danger:(st==="high"||st==="low")?C.warn:"#d1fae5";
+          return <div key={t.key} style={{marginBottom:10}}>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:2}}>
+              <label style={{fontSize:12,fontWeight:500,color:C.tPrim}}>{txt(t.en,t.ar)}</label>
+              <div style={{display:"flex",gap:4,alignItems:"center"}}>
+                <span style={{fontSize:10,color:C.tSec}}>{t.unit}</span>
+                {st!=="empty"&&<span style={{background:sc.bg,color:sc.color,borderRadius:10,padding:"1px 7px",fontSize:10,fontWeight:700}}>{txt(sc.lbl.en,sc.lbl.ar)}</span>}
+              </div>
+            </div>
+            <div style={{display:"flex",gap:6,alignItems:"center"}}>
+              <input key={clearKey} defaultValue={vals[t.key]||""} onBlur={e=>setVals(p=>({...p,[t.key]:e.target.value}))} placeholder={t.unit} style={{...inp,flex:1,borderColor:bc}}/>
+              <div style={{flexShrink:0,textAlign:"end"}}><div style={{fontSize:10,color:C.tSec}}>{tr.tests.range}: {t.range}</div>{pv&&vals[t.key]&&<Delta curr={vals[t.key]} prev={pv}/>}</div>
+            </div>
+          </div>;
+        })}
+      </CatBlock>)}
+      {error&&<div style={{background:"#fee2e2",color:C.danger,padding:"9px 12px",borderRadius:9,marginBottom:10,fontSize:12}}>{error}</div>}
+      <div style={{display:"flex",gap:9}}>
+        <button onClick={analyze} disabled={analyzing} style={Btn(C.accent,true,analyzing)}>{analyzing?tr.tests.analyzing:tr.tests.analyzeBtn}</button>
+        <button onClick={()=>{setVals({});setClearKey(k=>k+1);}} style={Btn("#6b7280")}>{tr.tests.clearBtn}</button>
+      </div>
+    </div>;
+  }
+
+  /* ══ ANALYSIS ══ */
+  function AnalysisTab(){
+    if(!analysis)return <Empty msg={tr.analysis.runFirst} btn={tr.nav.tests} onBtn={()=>setTab("tests")}/>;
+    const s=OS[analysis.overallStatus]||OS.good,prev=history.length>1?history[history.length-2]:null;
+    return <div>
+      <div style={{background:s.bg,borderRadius:14,padding:"17px 19px",marginBottom:12,display:"flex",alignItems:"center",gap:13,flexWrap:"wrap"}}>
+        <ScoreGauge score={analysis.overallScore} color={s.text}/>
+        <div style={{flex:1}}>
+          <div style={{fontSize:11,color:s.text,opacity:.8,marginBottom:2}}>{tr.analysis.overall}</div>
+          <div style={{fontSize:18,fontWeight:800,color:s.text}}>{txt(s.lbl.en,s.lbl.ar)}</div>
+          {prev&&<div style={{fontSize:11,color:s.text,opacity:.7,marginTop:2}}>{tr.analysis.vs}: {prev.score}→{analysis.overallScore} {analysis.overallScore>prev.score?"📈":analysis.overallScore<prev.score?"📉":"⟷"}</div>}
+        </div>
+      </div>
+      {analysis.urgentAlerts?.length>0&&<div style={{background:"#fef2f2",border:`1px solid #fecaca`,borderRadius:11,padding:"11px 14px",marginBottom:11}}>
+        <div style={{fontWeight:700,color:C.danger,marginBottom:7,fontSize:13}}>{tr.analysis.urgent}</div>
+        {analysis.urgentAlerts.map((a,i)=><div key={i} style={{color:"#991b1b",fontSize:12,marginBottom:4,display:"flex",gap:7}}><span>⚠️</span><span>{txt(a.en,a.ar)}</span></div>)}
+      </div>}
+      <div style={{...card}}>
+        <div style={{fontWeight:700,color:C.tPrim,marginBottom:8,fontSize:13}}>{tr.analysis.conditions}</div>
+        {analysis.conditions?.length>0?<div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+          {analysis.conditions.map((c,i)=>{const[col,bg]=c.severity==="severe"?[C.danger,"#fee2e2"]:c.severity==="moderate"?[C.warn,C.goldLight]:[C.success,"#dcfce7"];return<div key={i} style={{background:bg,border:`1px solid ${col}`,borderRadius:19,padding:"4px 10px",display:"flex",alignItems:"center",gap:4}}><span style={{fontSize:13}}>{c.icon}</span><span style={{fontSize:11,fontWeight:700,color:col}}>{txt(c.nameEn,c.nameAr)}</span></div>;})}
+        </div>:<p style={{color:C.tSec,fontSize:12}}>{tr.analysis.noConditions}</p>}
+      </div>
+      <div style={{fontWeight:700,color:C.tPrim,marginBottom:8,fontSize:13}}>{tr.analysis.specialists}</div>
+      {Object.entries(analysis.specialists||{}).map(([key,sp])=><div key={key} style={{...card,padding:0,overflow:"hidden"}}>
+        <button onClick={()=>setOpenSpec(p=>({...p,[key]:!p[key]}))} style={{width:"100%",background:C.bgSec,border:"none",padding:"10px 15px",cursor:"pointer",display:"flex",justifyContent:"space-between",alignItems:"center",textAlign:isAr?"right":"left"}}>
+          <div><span style={{fontSize:13,fontWeight:700,color:C.accent}}>{txt(SPEC_NAMES.en[key],SPEC_NAMES.ar[key])}</span><span style={{marginInlineStart:6,fontSize:11,color:C.tSec}}>{txt(sp.statusEn,sp.statusAr)}</span></div>
+          <span style={{color:C.tSec,fontSize:11}}>{openSpec[key]?"▲":"▼"}</span>
+        </button>
+        {openSpec[key]&&<div style={{padding:"11px 15px"}}><p style={{color:C.tPrim,fontSize:12,lineHeight:1.7,marginTop:0}}>{txt(sp.findingsEn,sp.findingsAr)}</p><ul style={{margin:0,paddingInlineStart:15}}>{(isAr?sp.recommendationsAr:sp.recommendationsEn)?.map((r,i)=><li key={i} style={{color:C.tSec,fontSize:12,marginBottom:4,lineHeight:1.6}}>{r}</li>)}</ul></div>}
+      </div>)}
+      <div style={{display:"flex",gap:8,flexWrap:"wrap",marginTop:4}}>
+        <button onClick={()=>setTab("food")} style={Btn(C.accentMid)}>{tr.nav.food} →</button>
+        <button onClick={generateMeals} disabled={genMeals} style={Btn(C.gold,false,genMeals)}>{genMeals?"…":tr.meals.genBtn}</button>
+        <button onClick={()=>setShowExport(true)} style={Btn("#7c3aed")}>📄 PDF</button>
+      </div>
+    </div>;
+  }
+
+  /* ══ FOOD ══ */
+  function FoodTab(){
+    if(!analysis?.foodGuide)return <Empty msg={tr.food.runFirst} btn={tr.nav.tests} onBtn={()=>setTab("tests")}/>;
+    const{eat,limit,avoid}=analysis.foodGuide;
+    function Sec({items,label,bg,border,col}){return<div style={{marginBottom:16}}>
+      <h3 style={{color:col,marginBottom:8,fontSize:14,fontWeight:700}}>{label}</h3>
+      {items?.map((f,i)=><div key={i} style={{background:bg,border:`1px solid ${border}`,borderRadius:10,padding:"9px 12px",marginBottom:7}}>
+        <div style={{fontWeight:700,color:C.tPrim,marginBottom:4,fontSize:13}}>{txt(f.foodEn,f.foodAr)}</div>
+        <div style={{display:"flex",flexWrap:"wrap",gap:4}}><Chip label={tr.food.qty} val={txt(f.quantityEn,f.quantityAr)} color={col}/><Chip label={tr.food.timing} val={txt(f.timingEn,f.timingAr)} color={col}/><Chip label={tr.food.why} val={txt(f.reasonEn,f.reasonAr)} color={col}/></div>
+      </div>)}
+    </div>;}
+    return <div>
+      <div style={{...card,background:C.accentMid,color:"#fff",textAlign:"center"}}><h2 style={{margin:"0 0 3px",fontSize:17}}>{tr.food.title}</h2></div>
+      <div style={{background:C.goldLight,borderRadius:10,padding:"10px 14px",marginBottom:14,border:`1px solid #fde68a`}}><div style={{fontWeight:700,color:C.gold,marginBottom:4,fontSize:12}}>🕐 {tr.food.timingGuide}</div><div style={{color:"#78350f",fontSize:12,lineHeight:1.7}}>{txt(analysis.mealTimingEn,analysis.mealTimingAr)}</div></div>
+      <Sec items={eat}   label={tr.food.eat}   bg="#f0fdf4"     border="#86efac" col={C.success}/>
+      <Sec items={limit} label={tr.food.limit} bg={C.goldLight} border="#fde68a" col={C.warn}/>
+      <Sec items={avoid} label={tr.food.avoid} bg="#fef2f2"     border="#fecaca" col={C.danger}/>
+      <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+        <button onClick={generateMeals} disabled={genMeals} style={Btn(C.gold,true,genMeals)}>{genMeals?tr.meals.genBusy:tr.meals.genBtn}</button>
+        <button onClick={()=>setShowExport(true)} style={Btn("#7c3aed")}>📄 PDF</button>
+      </div>
+    </div>;
+  }
+
+  /* ══ MEALS ══ */
+  function MealsTab(){
+    if(!analysis)return <Empty msg={tr.meals.runFirst} btn={tr.nav.tests} onBtn={()=>setTab("tests")}/>;
+    if(!meals&&!genMeals)return <div style={{textAlign:"center",padding:"40px 16px"}}><div style={{fontSize:52,marginBottom:9}}>👨‍🍳</div><h2 style={{color:C.tPrim,marginBottom:4,fontSize:18}}>{tr.meals.title}</h2><p style={{color:C.tSec,marginBottom:18,fontSize:13}}>{tr.meals.sub}</p><button onClick={generateMeals} style={Btn(C.gold,true)}>{tr.meals.genBtn}</button></div>;
+    if(genMeals)return <div style={{textAlign:"center",padding:"54px 16px"}}><div style={{fontSize:52,marginBottom:9}}>🍳</div><div style={{color:C.tPrim,fontSize:14,marginBottom:13}}>{tr.meals.genBusy}</div><Spin/></div>;
+    const defs=[{key:"breakfast",label:tr.meals.breakfast},{key:"lunch",label:tr.meals.lunch},{key:"dinner",label:tr.meals.dinner},{key:"snack",label:tr.meals.snack}];
+    return <div>
+      <div style={{...card,background:"linear-gradient(135deg,#78350f,#b45309)",color:"#fff",textAlign:"center"}}><h2 style={{margin:"0 0 2px",fontSize:17}}>{tr.meals.title}</h2><p style={{margin:0,opacity:.85,fontSize:11}}>{tr.meals.sub}</p></div>
+      {defs.map(({key,label})=>{const m=meals[key];if(!m)return null;return<div key={key} style={{...card,borderTop:`3px solid ${C.gold}`}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:8}}>
+          <div><div style={{fontSize:14,fontWeight:800,color:C.gold}}>{label}</div><div style={{fontSize:14,fontWeight:700,color:C.tPrim,marginTop:1}}>{txt(m.nameEn,m.nameAr)}</div><div style={{fontSize:11,color:C.tSec,marginTop:1}}>{txt(m.descEn,m.descAr)}</div></div>
+          <div style={{textAlign:"end",fontSize:10,color:C.tSec,flexShrink:0}}>{m.prepTime&&<div>{tr.meals.prep}: <b>{m.prepTime}</b></div>}{m.servings&&<div>{tr.meals.servings}: <b>{m.servings}</b></div>}</div>
+        </div>
+        <details style={{marginBottom:8}}><summary style={{cursor:"pointer",fontWeight:700,color:C.accent,fontSize:12}}>🧾 {tr.meals.ingr}</summary><div style={{paddingTop:6}}>{m.ingredients?.map((ing,i)=><div key={i} style={{display:"flex",justifyContent:"space-between",padding:"3px 0",borderBottom:`1px solid ${C.border}`,fontSize:11}}><span style={{color:C.tPrim}}>{txt(ing.itemEn,ing.itemAr)}</span><span style={{color:C.gold,fontWeight:700}}>{ing.qty}</span></div>)}</div></details>
+        <details style={{marginBottom:8}}><summary style={{cursor:"pointer",fontWeight:700,color:C.accent,fontSize:12}}>👨‍🍳 {tr.meals.steps}</summary><ol style={{margin:"6px 0 0",paddingInlineStart:15}}>{(isAr?m.stepsAr:m.stepsEn)?.map((s,i)=><li key={i} style={{fontSize:12,color:C.tPrim,marginBottom:5,lineHeight:1.6}}>{s}</li>)}</ol></details>
+        {(m.chefTipEn||m.chefTipAr)&&<div style={{background:C.goldLight,borderRadius:7,padding:"7px 10px",marginBottom:7,border:`1px solid #fde68a`}}><span style={{fontWeight:700,color:C.gold,fontSize:11}}>✨ {tr.meals.tip}: </span><span style={{color:"#78350f",fontSize:11}}>{txt(m.chefTipEn,m.chefTipAr)}</span></div>}
+        {m.benefits?.length>0&&<div style={{display:"flex",flexWrap:"wrap",gap:4}}>{m.benefits.map((b,i)=><span key={i} style={{background:"#dcfce7",color:C.success,borderRadius:19,padding:"2px 8px",fontSize:10,fontWeight:500}}>✓ {b}</span>)}</div>}
+      </div>;})}
+      <div style={{display:"flex",gap:8,flexWrap:"wrap",marginTop:4}}>
+        <button onClick={generateMeals} disabled={genMeals} style={Btn(C.gold)}>🔄 {tr.meals.genBtn}</button>
+        <button onClick={()=>setShowExport(true)} style={Btn("#7c3aed")}>📄 PDF</button>
+      </div>
+    </div>;
+  }
+
+  /* ══ HISTORY ══ */
+  function HistoryTab(){
+    const sorted=[...history].reverse();
+    const scores=history.map(r=>r.score);
+    const sparkData={};TREND_METRICS.forEach(m=>{sparkData[m.key]=history.map(r=>r.vals?.[m.key]).filter(v=>v!==undefined&&v!=="").map(Number).filter(n=>!isNaN(n));});
+    return <div>
+      <div style={{...card,background:C.accent,color:"#fff",textAlign:"center"}}><h2 style={{margin:"0 0 3px",fontSize:17}}>{tr.history.title}</h2><p style={{margin:0,opacity:.85,fontSize:11}}>{tr.history.subtitle} — {history.length} {tr.history.sessions}</p></div>
+      {!history.length&&<Empty msg={tr.history.noHistory}/>}
+      {scores.length>=2&&<div style={{...card,padding:"13px 16px"}}>
+        <div style={{fontWeight:700,color:C.tPrim,fontSize:13,marginBottom:8}}>📈 {tr.history.trendChart}</div>
+        <div style={{display:"flex",alignItems:"flex-end",gap:11}}>
+          <Sparkline values={scores} color={sclr(scores[scores.length-1])} w={195} h={48}/>
+          <div><div style={{fontSize:30,fontWeight:900,color:sclr(scores[scores.length-1]),lineHeight:1}}>{scores[scores.length-1]}</div><div style={{fontSize:10,color:C.tSec}}>/100</div>{scores.length>1&&<span style={{fontSize:10,color:scores[scores.length-1]>scores[scores.length-2]?C.success:C.danger,fontWeight:700}}>{scores[scores.length-1]>scores[scores.length-2]?"▲":"▼"} {Math.abs(scores[scores.length-1]-scores[scores.length-2])}</span>}</div>
+        </div>
+        <div style={{display:"flex",justifyContent:"space-between",marginTop:3,fontSize:10,color:C.tSec}}><span>{fmtDate(history[0].date,isAr)}</span><span>{fmtDate(history[history.length-1].date,isAr)}</span></div>
+      </div>}
+      {history.length>=2&&<div style={{...card}}>
+        <div style={{fontWeight:700,color:C.tPrim,fontSize:13,marginBottom:9}}>📊 {tr.history.metricsChart}</div>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
+          {TREND_METRICS.map(m=>{const data=sparkData[m.key];if(data.length<2)return null;const last=data[data.length-1],prev=data[data.length-2],delta=last-prev;const good=m.dir==="good"?delta>=0:m.dir==="bad"?delta<=0:true;const clr=delta===0?C.sta:good?C.imp:C.wors;return<div key={m.key} style={{background:C.bgSec,borderRadius:8,padding:"8px 10px",border:`1px solid ${C.border}`}}>
+            <div style={{fontSize:10,fontWeight:700,color:C.tSec,marginBottom:4}}>{txt(m.en,m.ar)}</div>
+            <Sparkline values={data} color={clr} w={90} h={27}/>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginTop:3}}><span style={{fontSize:12,fontWeight:700,color:C.tPrim}}>{last} <span style={{fontSize:9,fontWeight:400}}>{m.unit}</span></span><span style={{fontSize:10,color:clr,fontWeight:700}}>{delta>0?"▲":delta<0?"▼":"⟷"} {Math.abs(delta).toFixed(1)}</span></div>
+          </div>;})}
+        </div>
+      </div>}
+      <div style={{...card}}>
+        <div style={{fontWeight:700,color:C.tPrim,fontSize:13,marginBottom:8}}>{tr.history.trendTitle}</div>
+        {history.length<2?<div style={{color:C.tSec,fontSize:12}}>{tr.history.trendNeed2}</div>:<>
+          <button onClick={analyzeTrends} disabled={genTrend} style={Btn(C.accent,true,genTrend)}>{genTrend?<span style={{display:"flex",alignItems:"center",justifyContent:"center",gap:6}}><Spin sm/>{tr.history.trendBusy}</span>:tr.history.trendBtn}</button>
+          {trendReport&&<div style={{marginTop:12}}>
+            {(()=>{const t2=trendReport.overallTrend,bg=t2==="improving"?"#f0fdf4":t2==="worsening"?"#fef2f2":C.goldLight,cl=t2==="improving"?C.imp:t2==="worsening"?C.wors:C.warn;return<div style={{background:bg,border:`1px solid ${cl}`,borderRadius:10,padding:"10px 13px",marginBottom:10}}><div style={{fontWeight:700,color:cl,fontSize:14}}>{txt(trendReport.overallTrendLabelEn,trendReport.overallTrendLabelAr)}</div><div style={{color:cl,fontSize:12,marginTop:3,lineHeight:1.6,opacity:.9}}>{txt(trendReport.summaryEn,trendReport.summaryAr)}</div></div>;})()}
+            {trendReport.improving?.length>0&&<div style={{marginBottom:9}}><div style={{fontWeight:700,color:C.imp,fontSize:12,marginBottom:5}}>{tr.history.improving}</div>{trendReport.improving.map((x,i)=><div key={i} style={{background:"#f0fdf4",borderRadius:7,padding:"6px 10px",marginBottom:4,border:"1px solid #86efac",fontSize:11}}><b style={{color:C.imp}}>{txt(x.metricEn,x.metricAr)}: </b>{txt(x.detailEn,x.detailAr)}</div>)}</div>}
+            {trendReport.worsening?.length>0&&<div style={{marginBottom:9}}><div style={{fontWeight:700,color:C.wors,fontSize:12,marginBottom:5}}>{tr.history.worsening}</div>{trendReport.worsening.map((x,i)=><div key={i} style={{background:"#fef2f2",borderRadius:7,padding:"6px 10px",marginBottom:4,border:"1px solid #fecaca",fontSize:11}}><b style={{color:C.wors}}>{txt(x.metricEn,x.metricAr)}: </b>{txt(x.detailEn,x.detailAr)}</div>)}</div>}
+            {((isAr?trendReport.priorityActionsAr:trendReport.priorityActionsEn)||[]).length>0&&<div style={{marginBottom:9}}><div style={{fontWeight:700,color:C.tPrim,fontSize:12,marginBottom:5}}>🎯 {tr.history.priority}</div>{(isAr?trendReport.priorityActionsAr:trendReport.priorityActionsEn).map((a,i)=><div key={i} style={{display:"flex",gap:6,marginBottom:4,fontSize:12}}><span style={{color:C.gold,fontWeight:700}}>{i+1}.</span><span style={{color:C.tPrim}}>{a}</span></div>)}</div>}
+            {(trendReport.forecastEn||trendReport.forecastAr)&&<div style={{background:"#eff6ff",borderRadius:8,padding:"8px 12px",border:"1px solid #bfdbfe"}}><div style={{fontWeight:700,color:"#1e40af",marginBottom:3,fontSize:11}}>🔭 {tr.history.forecast}</div><div style={{color:"#1e3a8a",fontSize:11,lineHeight:1.6}}>{txt(trendReport.forecastEn,trendReport.forecastAr)}</div></div>}
+          </div>}
+        </>}
+      </div>
+      {sorted.length>0&&<div>
+        <div style={{fontWeight:700,color:C.tPrim,fontSize:13,marginBottom:8}}>📋 {tr.history.session} ({sorted.length})</div>
+        {sorted.map((r,idx)=>{const s=OS[r.status]||OS.good,open=openSess[r.id];return<div key={r.id} style={{...card,padding:0,overflow:"hidden",marginBottom:9}}>
+          <button onClick={()=>setOpenSess(p=>({...p,[r.id]:!p[r.id]}))} style={{width:"100%",background:C.bgSec,border:"none",padding:"10px 14px",cursor:"pointer",display:"flex",alignItems:"center",gap:9,textAlign:isAr?"right":"left"}}>
+            <div style={{width:36,height:36,borderRadius:"50%",background:s.bg,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}}><span style={{fontSize:13,fontWeight:900,color:s.text}}>{r.score}</span></div>
+            <div style={{flex:1}}><div style={{fontSize:12,fontWeight:700,color:C.tPrim}}>{txt(s.lbl.en,s.lbl.ar)}</div><div style={{fontSize:10,color:C.tSec}}>{fmtDate(r.date,isAr)}</div></div>
+            {idx===0&&<span style={{background:"#dcfce7",color:C.success,fontSize:9,fontWeight:700,borderRadius:8,padding:"1px 6px"}}>Latest</span>}
+            <span style={{color:C.tSec,fontSize:11}}>{open?"▲":"▼"}</span>
+          </button>
+          {open&&<div style={{padding:"10px 14px"}}>
+            {r.analysis?.conditions?.length>0&&<div style={{display:"flex",flexWrap:"wrap",gap:4,marginBottom:8}}>{r.analysis.conditions.map((c,i)=><span key={i} style={{background:C.bgSec,border:`1px solid ${C.border}`,borderRadius:15,padding:"2px 8px",fontSize:10}}>{c.icon} {txt(c.nameEn,c.nameAr)}</span>)}</div>}
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:5,marginBottom:9}}>
+              {TREND_METRICS.map(m=>{const v=r.vals?.[m.key];if(!v)return null;const tt=TESTS.find(x=>x.key===m.key),st=tt?getStatus(tt,v):"empty",sc=SS[st];return<div key={m.key} style={{display:"flex",justifyContent:"space-between",background:sc.bg||"#f9fafb",borderRadius:6,padding:"3px 7px",fontSize:11}}><span style={{color:C.tSec}}>{txt(m.en,m.ar)}</span><span style={{fontWeight:700,color:sc.color||C.tPrim}}>{v} {m.unit}</span></div>;}).filter(Boolean)}
+            </div>
+            <div style={{display:"flex",gap:7,flexWrap:"wrap"}}>
+              <button onClick={()=>restoreSession(r)} style={Btn(C.accent)}>📂 {tr.history.loadSession}</button>
+              <button onClick={()=>deleteSession(r.id)} style={Btn(C.danger)}>🗑 {tr.history.deleteSession}</button>
+            </div>
+          </div>}
+        </div>;})}
+      </div>}
+      <div style={{display:"flex",gap:8,flexWrap:"wrap",marginTop:6}}>
+        <button onClick={()=>setShowExport(true)} style={Btn("#7c3aed",true)}>📄 {tr.export.btn} PDF</button>
+        {history.length>0&&<button onClick={deleteAll} style={{...Btn("#9ca3af"),opacity:.75}}>{tr.history.deleteAll}</button>}
+      </div>
+    </div>;
+  }
+
+  /* ══ LAYOUT ══ */
+  const TABS=["home","tests","analysis","food","meals","history"];
+  const ICONS={home:"🏠",tests:"🔬",analysis:"📊",food:"🥗",meals:"👨‍🍳",history:"📈"};
+  const TabMap={home:HomeTab,tests:TestsTab,analysis:AnalysisTab,food:FoodTab,meals:MealsTab,history:HistoryTab};
+  const CurrentTab=TabMap[tab];
+
+  return <div dir={dir} style={{fontFamily:"'Noto Sans','Noto Sans Arabic',system-ui,sans-serif",background:C.bg,minHeight:"100vh",maxWidth:480,margin:"0 auto",position:"relative"}}>
+    {/* Header */}
+    <div style={{background:C.accent,padding:"11px 15px",position:"sticky",top:0,zIndex:100,display:"flex",alignItems:"center",justifyContent:"space-between",boxShadow:"0 2px 14px rgba(0,0,0,.35)",paddingTop:"max(11px, env(safe-area-inset-top, 11px))"}}>
+      <div><div style={{fontSize:16,fontWeight:900,color:"#fff"}}>{isAr?"🩺 حارس الصحة":"🩺 HealthGuard"}</div><div style={{fontSize:9,color:"rgba(255,255,255,.7)",marginTop:1}}>{isAr?"مساعدك الطبي والغذائي الذكي":"Your Personal Medical & Nutrition Intelligence"}</div></div>
+      <div style={{display:"flex",alignItems:"center",gap:6}}>
+        {analysis&&<button onClick={()=>setShowExport(true)} style={{background:"rgba(124,58,237,.85)",color:"#fff",border:"1px solid rgba(255,255,255,.3)",borderRadius:14,padding:"4px 10px",fontSize:10,cursor:"pointer",fontWeight:700}}>📄 PDF</button>}
+        {history.length>0&&<button onClick={()=>setTab("history")} style={{background:"rgba(255,255,255,.15)",color:"#fff",border:"1px solid rgba(255,255,255,.3)",borderRadius:14,padding:"3px 9px",fontSize:10,cursor:"pointer",fontWeight:700}}>📈 {history.length}</button>}
+        <button onClick={()=>setLang(l=>l==="en"?"ar":"en")} style={{background:"rgba(255,255,255,.15)",color:"#fff",border:"1px solid rgba(255,255,255,.3)",borderRadius:14,padding:"4px 10px",fontSize:10,fontWeight:600,cursor:"pointer"}}>{tr.langBtn}</button>
+      </div>
+    </div>
+
+    {savedMsg&&<div style={{background:C.accentMid,color:"#fff",textAlign:"center",padding:"6px 14px",fontSize:12,fontWeight:600}}>{savedMsg}</div>}
+
+    {/* Scrollable content */}
+    <div style={{padding:"12px 12px 86px",overflowY:"auto",WebkitOverflowScrolling:"touch"}}><CurrentTab/></div>
+
+    {/* Analyzing overlay */}
+    {analyzing&&<div style={{position:"fixed",inset:0,background:"rgba(0,0,0,.68)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:200}}>
+      <div style={{background:"#fff",borderRadius:18,padding:"24px 32px",textAlign:"center",maxWidth:250}}>
+        <Spin/>
+        <div style={{color:C.tPrim,fontWeight:700,marginTop:12,fontSize:13}}>{tr.tests.analyzing}</div>
+        <div style={{color:C.tSec,fontSize:11,marginTop:4}}>🩸 · 🫘 · ❤️ · 💉 · ⚖️ · 🥗</div>
+        {history.length>0&&<div style={{color:C.accent,fontSize:10,marginTop:4,fontWeight:600}}>{txt(`Including ${history.length} historical sessions`,`يشمل ${history.length} جلسات سابقة`)}</div>}
+      </div>
+    </div>}
+
+    {showExport&&<ExportModal/>}
+
+    {/* Bottom nav */}
+    <nav style={{position:"fixed",bottom:0,left:"50%",transform:"translateX(-50%)",width:"100%",maxWidth:480,background:C.navBg,display:"flex",borderTop:"1px solid rgba(255,255,255,.08)",zIndex:100,paddingBottom:"env(safe-area-inset-bottom, 0)"}}>
+      {TABS.map(t=><button key={t} onClick={()=>setTab(t)} style={{flex:1,background:"none",border:"none",padding:"8px 2px 9px",cursor:"pointer",display:"flex",flexDirection:"column",alignItems:"center",gap:1}}>
+        <span style={{fontSize:17}}>{ICONS[t]}</span>
+        <span style={{fontSize:8,fontWeight:tab===t?700:400,color:tab===t?C.navActive:"rgba(255,255,255,.4)",lineHeight:1}}>{tr.nav[t]}</span>
+        {tab===t&&<span style={{width:3,height:3,background:C.navActive,borderRadius:"50%",marginTop:1}}/>}
+      </button>)}
+    </nav>
+  </div>;
+}
+
+ReactDOM.render(<App/>, document.getElementById("root"));
+</script>
+</body>
+</html>
